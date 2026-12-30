@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { applyAccepted, auditFindings, scanCode, scanDeploy, scanDoors, scanSecrets } from "./security-scan.mjs";
+import { checkBadData, checkCookies, checkCors, checkExposedFiles, checkGuessing, checkHeaders, checkInputs, checkOtherPerson, checkPrivate, checkRedirects, localOnly, notFoundPage, probe } from "./security-probe.mjs";
+
+const rules = (f) => f.map((x) => x.rule);
+const FAKE = ["a8Kd93jfLs02", "mXq7Zp4Rt1Vb"].join(""); // joined so that no scanner takes this file for a leak
+
+test("secrets are found and never printed", () => {
+  const [f] = scanSecrets("lib/pay.ts", `const x = 1;\nconst RAZORPAY_KEY_SECRET = "${FAKE}";`);
+  assert.equal(f.level, "critical");
+  assert.equal(f.line, 2);
+  assert.ok(!JSON.stringify(f).includes(FAKE));
+  assert.equal(scanSecrets("a.ts", `const u = "postgres://app:${FAKE}@db.example.com/x"`).length, 1);
+});
+test("placeholders, variables and local databases are not secrets", () => {
+  for (const t of ["BETTER_AUTH_SECRET=change-me-to-a-long-random-string1", "KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}", "const apiKey = process.env.ADMIN_API_KEY", "postgres://memorize:memorize@localhost:5432/memorize", "postgres://a:${POSTGRES_PASSWORD}@db:5432/a"])
+    assert.deepEqual(scanSecrets("x.ts", t), [], t);
+});
+test("risky code is found, safe forms are not", () => {
+  assert.deepEqual(rules(scanCode("a.ts", "db.execute(`SELECT * FROM t WHERE id = '${id}'`)")), ["sql-injection"]);
+  assert.deepEqual(rules(scanCode("a.ts", "db.execute(sql`SELECT * FROM t WHERE id = ${id}`)")), []);
+  assert.deepEqual(rules(scanCode("a.ts", "execSync(`convert ${name}`)")), ["command-injection"]);
+  assert.deepEqual(rules(scanCode("a.ts", "const otp = Math.random()")), ["weak-random"]);
+  assert.deepEqual(rules(scanCode("a.ts", "process.env.NEXT_PUBLIC_RAZORPAY_KEY_SECRET")), ["public-secret"]);
+  assert.deepEqual(rules(scanCode("a.test.ts", "eval(x)")), []);
+});
+test("doors without a guard are listed", () => {
+  assert.deepEqual(rules(scanDoors("app/api/x/route.ts", "export async function GET() { return Response.json(await all()) }")), ["open-route"]);
+  assert.deepEqual(rules(scanDoors("app/api/x/route.ts", "export async function GET() { const s = await currentSession(); }")), []);
+  const actions = `"use server";\nasync function me() {\n  return requireUser();\n}\nexport async function a() {\n  await me();\n}\nexport async function b(id) {\n  await db.delete(id);\n}`;
+  const f = scanDoors("app/actions.ts", actions);
+  assert.equal(f.length, 1);
+  assert.match(f[0].what, /b\(\)/);
+});
+test("deploy mistakes are found", () => {
+  assert.deepEqual(rules(scanDeploy("docker-compose.yml", 'ports:\n  - "5432:5432"')), ["database-exposed"]);
+  assert.deepEqual(rules(scanDeploy("docker-compose.yml", 'ports:\n  - "127.0.0.1:5432:5432"')), []);
+  assert.deepEqual(rules(scanDeploy("deploy/Dockerfile", "FROM node\nCMD node x")), ["container-root"]);
+  assert.deepEqual(rules(scanDeploy("deploy/Dockerfile", "FROM node\nUSER app")), []);
+  assert.deepEqual(rules(scanDeploy(".github/workflows/d.yml", "uses: actions/checkout@v4\nuses: appleboy/ssh-action@v1")), ["workflow-unpinned"]);
+});
+test("an accepted finding needs a reason and comes back when its date passes", () => {
+  const f = [{ rule: "raw-html", file: "a.tsx" }];
+  const on = (x) => applyAccepted(f, [{ rule: "raw-html", file: "a.tsx", reason: "constant", until: "2027-06-30", ...x }], new Date("2027-01-01")).waived.length;
+  assert.equal(on({}), 1);
+  assert.equal(on({ until: "2026-12-31" }), 0);
+  assert.equal(on({ reason: "" }), 0);
+});
+test("a build-tool weakness ranks below one in production", () => {
+  const v = (name) => ({ name, severity: "critical", via: [{ title: "bad" }] });
+  const f = auditFindings({ vulnerabilities: { vite: v("vite"), next: v("next") } }, { vulnerabilities: { next: v("next") } });
+  assert.deepEqual(f.map((x) => x.level), ["low", "critical"]);
+});
+
+test("attacks refuse every address but this machine", async () => {
+  localOnly("http://localhost:3000");
+  for (const u of ["https://www.memorize-it.co.in", "http://localhost.attacker.example", "http://attacker.example/localhost:3000", "http://localhost@attacker.example"]) assert.throws(() => localOnly(u), /Refusing/);
+  await assert.rejects(probe({ base: "https://example.com" }), /Refusing/);
+});
+
+/** The same small app twice: once full of holes, once careful. */
+async function app(holes, fn) {
+  let tries = 0;
+  const srv = createServer((req, res) => {
+    const u = new URL(req.url, "http://x");
+    let raw = "";
+    req.on("data", (d) => (raw += d)).on("end", () => {
+      const send = (s, b = "", h = {}) => { res.writeHead(s, { "content-type": "text/html", ...(holes ? { "x-powered-by": "X" } : { "content-security-policy": "default-src 'self'; frame-ancestors 'none'", "x-content-type-options": "nosniff", "referrer-policy": "same-origin" }), ...h }); res.end(b); };
+      const c = req.headers.cookie;
+      if (u.pathname === "/.env") return holes ? send(200, "SECRET=1") : send(200, "<html>not here</html>");
+      if (u.pathname === "/private") return holes || c ? send(200, "data", holes ? { "access-control-allow-origin": req.headers.origin ?? "", "access-control-allow-credentials": "true" } : {}) : send(302, "", { location: "/login" });
+      if (u.pathname === "/note/1") return holes ? send(200, "note") : send(c === "s=a" ? 200 : 404);
+      if (u.pathname === "/search") return send(200, holes ? u.searchParams.get("q") : u.searchParams.get("q").replace(/</g, "&lt;"));
+      if (u.pathname === "/go") return send(302, "", { location: holes ? u.searchParams.get("to") : "/" });
+      if (u.pathname === "/api") { try { const b = JSON.parse(raw); if (holes) b.id.trim(); return send(200); } catch { return send(holes ? 500 : 400); } }
+      if (u.pathname === "/signin") return !holes && ++tries > 5 ? send(429) : send(401);
+      send(200, "ok");
+    });
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  try { await fn(`http://127.0.0.1:${srv.address().port}`); } finally { srv.close(); srv.closeAllConnections(); }
+}
+for (const [holes, want] of [[true, "fail"], [false, "pass"]])
+  test(`every attack ${holes ? "gets through an app with holes" : "is stopped by a careful app"}`, async () => {
+    await app(holes, async (b) => {
+      const all = [
+        ...(await checkHeaders(b)), await checkExposedFiles(b), await checkPrivate(b, ["/private"]), await checkCors(b, ["/private"]),
+        await checkInputs(b, ["/search?q={x}"]), await checkRedirects(b, ["/go?to={url}"]), await checkBadData(b, [{ path: "/api", body: { id: "1" } }]),
+        await checkOtherPerson(b, { path: "/note/1", owner: "s=a", other: "s=b" }), (await checkGuessing(b, { path: "/signin", body: {} }, {}))[0],
+      ];
+      for (const r of all) assert.equal(r.result, want, `${r.id}: ${r.detail}`);
+    });
+  });
+test("a test whose owner is refused proves nothing and says so", async () => {
+  await app(false, async (b) => assert.equal((await checkOtherPerson(b, { path: "/note/1", owner: "s=zz", other: "s=b" })).result, "review"));
+});
+test("the sign-in cookie's flags are read", () => {
+  assert.equal(checkCookies(["session=1; HttpOnly; SameSite=Lax"], false).result, "pass");
+  assert.equal(checkCookies(["session=1; HttpOnly; SameSite=Lax"], true).result, "fail");
+  assert.equal(checkCookies(["session=1"], false).result, "fail");
+});
+test("a streamed not-found page is closed, although its status is 200", () => {
+  assert.ok(notFoundPage('{"digest":"NEXT_HTTP_ERROR_FALLBACK;404"}'));
+  assert.ok(!notFoundPage("<h1>Billing admin</h1>"));
+});

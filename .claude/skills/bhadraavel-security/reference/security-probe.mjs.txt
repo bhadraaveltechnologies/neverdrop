@@ -1,0 +1,214 @@
+// Attacks our own app the way a stranger would (bhadraavel-security). No dependencies.
+//   node security-probe.mjs probe.json                     every attack, LOCAL COPY ONLY
+//   node security-probe.mjs --live https://our-site --ours  a dozen ordinary reads of our own live site
+// The attacks refuse any address but this machine: they guess passwords and
+// send broken data. --live sends plain GETs only. Neither is for anyone else's site.
+//
+// probe.json (all but base optional):
+// { "base": "http://localhost:3000",
+//   "private": ["/", "/account", "/api/billing/me"],            closed when signed out
+//   "apis": [{ "path": "/api/x", "body": { "id": "1" } }],      POST routes to send bad data to
+//   "inputs": ["/search?q={x}", "/n/{x}"],                      where a stranger's text goes in
+//   "redirects": ["/login?next={url}"],                         where an address goes in
+//   "signIn": { "path": "/api/auth/sign-in/email", "body": { "email": "a@example.com", "password": "…" } },
+//   "wrong": { "password": "definitely-wrong-1" },              what to change for a failed sign-in
+//   "unknown": { "email": "nobody@example.com" } }              an account that does not exist
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const EVIL = "https://attacker.example";
+
+/** The address must BE this machine; "localhost" merely appearing in it is not enough. */
+export function localOnly(url) {
+  const h = new URL(url).hostname;
+  if (!["localhost", "127.0.0.1", "[::1]"].includes(h)) throw new Error(`Refusing to attack ${h}: attacks run against a local copy only.`);
+}
+
+const result = (id, title, ok, level, detail) => ({ id, title, result: ok === null ? "review" : ok ? "pass" : "fail", level: ok ? null : level, detail });
+const get = (url, o = {}) => fetch(url, { redirect: "manual", signal: AbortSignal.timeout(15000), ...o });
+const post = (url, body, headers = {}) =>
+  get(url, { method: "POST", headers: { "content-type": "application/json", origin: new URL(url).origin, ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+
+const LEAK = /\bat [\w.<>]+ \(?(?:\/|file:|webpack)|node_modules\/|syntax error at or near|SQLSTATE|PostgresError|ECONNREFUSED|Traceback \(most recent/;
+
+export async function checkHeaders(base, page = "/login") {
+  const h = (await get(base + page)).headers;
+  const csp = h.get("content-security-policy") ?? "";
+  const out = [
+    result("frame", "Another site cannot put ours inside its page", /frame-ancestors/.test(csp) || /deny|sameorigin/i.test(h.get("x-frame-options") ?? ""), "medium", "Needs frame-ancestors or X-Frame-Options (clickjacking)"),
+    result("nosniff", "Browsers do not guess file types", /nosniff/i.test(h.get("x-content-type-options") ?? ""), "low", "Needs X-Content-Type-Options: nosniff"),
+    result("referrer", "Private addresses are not passed on to other sites", Boolean(h.get("referrer-policy")), "low", "Needs Referrer-Policy: strict-origin-when-cross-origin"),
+    result("csp", "Injected scripts are blocked", /script-src|default-src/.test(csp), "low", "Needs a Content-Security-Policy with script-src (try Report-Only first)"),
+    result("powered-by", "The server does not name its software", !h.get("x-powered-by"), "low", `X-Powered-By: ${h.get("x-powered-by")}`),
+  ];
+  if (base.startsWith("https:")) out.push(result("hsts", "Browsers always use the secure address", /max-age=\d{7,}/.test(h.get("strict-transport-security") ?? ""), "medium", "Needs Strict-Transport-Security, max-age a year"));
+  return out;
+}
+
+const EXPOSED = [["/.env", /^[A-Z_]+=/m], ["/.env.local", /^[A-Z_]+=/m], ["/.git/HEAD", /^ref:/], ["/.git/config", /\[core\]/], ["/docker-compose.yml", /^services:/m], ["/backup.sql", /CREATE TABLE|PostgreSQL database dump/i], ["/package.json", /"dependencies"/]];
+export async function checkExposedFiles(base) {
+  const open = [];
+  for (const [p, sign] of EXPOSED) {
+    const r = await get(base + p);
+    if (r.status === 200 && sign.test((await r.text()).slice(0, 5000))) open.push(p);
+  }
+  return result("files", "Secret and source files cannot be downloaded", !open.length, "critical", open.join(", ") || `${EXPOSED.length} usual places tried`);
+}
+
+/** Next.js streams its "not found" page with status 200 once a page has begun to load: closed, not open. */
+export const notFoundPage = (html) => /NEXT_HTTP_ERROR_FALLBACK;404|"digest":"NEXT_NOT_FOUND"/.test(html);
+
+export async function checkPrivate(base, paths) {
+  const open = [];
+  for (const p of paths) {
+    const r = await get(base + p);
+    if (r.status < 300 && !notFoundPage(await r.text())) open.push(`${p} (${r.status})`);
+  }
+  return result("private", "Private pages are closed when signed out", !open.length, "high", open.length ? `Answered: ${open.join(", ")}. Read what they gave away` : `${paths.length} tried`);
+}
+
+export async function checkCors(base, paths) {
+  const bad = [];
+  for (const p of paths) {
+    const h = (await get(base + p, { headers: { origin: EVIL } })).headers;
+    if (h.get("access-control-allow-origin") === EVIL && h.get("access-control-allow-credentials") === "true") bad.push(p);
+  }
+  return result("cors", "Another site cannot read a signed-in person's data", !bad.length, "high", bad.join(", ") || `${paths.length} tried`);
+}
+
+const PAYLOADS = [["SQL", "' OR '1'='1"], ["SQL", "1;SELECT pg_sleep(0)--"], ["script", '"><script>alert(7391)</script>'], ["path", "../../../../etc/passwd"], ["path", "..%2f..%2f..%2f..%2fetc%2fpasswd"], ["template", "{{7391*3}}"]];
+export async function checkInputs(base, inputs) {
+  const bad = [];
+  for (const t of inputs)
+    for (const [kind, x] of PAYLOADS) {
+      const r = await get(base + t.replace("{x}", encodeURIComponent(x)));
+      const body = await r.text();
+      if (r.status >= 500) bad.push(`${t} broke (${r.status}) on ${kind} text`);
+      else if (LEAK.test(body)) bad.push(`${t} showed inner error details on ${kind} text`);
+      if (body.includes("<script>alert(7391)</script>") && /html/.test(r.headers.get("content-type") ?? "")) bad.push(`${t} ran our script (XSS)`);
+      if (/root:.*:0:0:/.test(body)) bad.push(`${t} gave away a server file`);
+      if (kind === "template" && body.includes("22173")) bad.push(`${t} ran our template`);
+    }
+  return result("inputs", "Hostile text in addresses is harmless", !bad.length, "high", bad.join("; ") || `${inputs.length * PAYLOADS.length} tried`);
+}
+
+export async function checkRedirects(base, templates) {
+  const bad = [];
+  for (const t of templates)
+    for (const u of [EVIL, "//attacker.example", "/\\attacker.example"]) {
+      const r = await get(base + t.replace("{url}", encodeURIComponent(u)));
+      const to = r.headers.get("location");
+      if (to && new URL(to, base).hostname === "attacker.example") bad.push(t);
+    }
+  return result("redirect", "Our links cannot send people to a fake site", !bad.length, "medium", [...new Set(bad)].join(", ") || `${templates.length} tried (server redirects only: read the code for ones made in the browser)`);
+}
+
+const BROKEN = ["{", "[]", "null", '{"__proto__":{"admin":true}}'];
+export async function checkBadData(base, apis, cookie = "") {
+  const bad = [];
+  for (const { path: p, body = {} } of apis) {
+    const wrong = Object.keys(body).flatMap((k) => [{ ...body, [k]: null }, { ...body, [k]: { $ne: "" } }, { ...body, [k]: "' OR 1=1--" }, { ...body, [k]: "x".repeat(20000) }].map((b) => JSON.stringify(b)));
+    for (const b of [...BROKEN, ...wrong]) {
+      const r = await post(base + p, b, { cookie });
+      const text = await r.text();
+      if (r.status >= 500) bad.push(`${p} broke (${r.status}) on ${b.slice(0, 50)}`);
+      else if (LEAK.test(text)) bad.push(`${p} showed inner error details`);
+    }
+  }
+  return result("bad-data", "Broken requests are refused politely", !bad.length, "medium", [...new Set(bad)].slice(0, 8).join("; ") || `${apis.length} routes tried${cookie ? ", signed in" : ""}`);
+}
+
+export async function signIn(base, s) {
+  const r = await post(base + s.path, s.body);
+  const set = r.headers.getSetCookie();
+  return { ok: r.ok, status: r.status, set, cookie: set.map((c) => c.split(";")[0]).join("; ") };
+}
+
+export function checkCookies(set, https) {
+  const bad = [];
+  for (const c of set) {
+    const name = c.split("=")[0];
+    if (!/session|token|auth|sid/i.test(name)) continue;
+    if (!/;\s*httponly/i.test(c)) bad.push(`${name}: a script can read it (HttpOnly)`);
+    if (!/;\s*samesite=(lax|strict)/i.test(c)) bad.push(`${name}: sent from other sites (SameSite)`);
+    if (https && !/;\s*secure/i.test(c)) bad.push(`${name}: may travel unencrypted (Secure)`);
+  }
+  return result("cookies", "The sign-in cookie cannot be stolen by a script", set.length ? !bad.length : null, "high", bad.join("; ") || (set.length ? "HttpOnly and SameSite set" : "No cookie was given"));
+}
+
+/** Twelve wrong passwords; then twelve more pretending to come from new addresses each time. */
+export async function checkGuessing(base, s, wrong) {
+  const body = { ...s.body, ...wrong };
+  const tries = async (spoof) => {
+    for (let i = 1; i <= 12; i++) {
+      const r = await post(base + s.path, body, spoof ? { "x-forwarded-for": `203.0.113.${i}` } : { "x-forwarded-for": "198.51.100.7" });
+      if (r.status === 429 || r.status === 423) return i;
+    }
+    return 0;
+  };
+  const plain = await tries(false);
+  const spoofed = await tries(true);
+  return [
+    result("guessing", "Password guessing is stopped", Boolean(plain), "high", plain ? `Stopped at try ${plain}` : "12 wrong passwords in a row, never slowed. If this is a dev build, repeat on the production build"),
+    result("guessing-spoofed", "Changing address does not restart the guessing", spoofed ? true : null, "medium", spoofed ? `Stopped at try ${spoofed}` : "The limit follows X-Forwarded-For: check that the proxy in front overwrites it, and that guesses are also limited per account"),
+  ];
+}
+
+export async function checkEnumeration(base, s, wrong, unknown) {
+  const ask = async (extra) => { const r = await post(base + s.path, { ...s.body, ...wrong, ...extra }, { "x-forwarded-for": `192.0.2.${extra.email ? 1 : 2}` }); return `${r.status} ${await r.text()}`; };
+  const a = await ask({}), b = await ask(unknown);
+  return result("enumeration", "Sign-in does not reveal who has an account", a.startsWith("429") || b.startsWith("429") ? null : a === b, "low", a === b ? "Same answer for a real and an unknown account" : "The answers differ");
+}
+
+/** The most important test: does B get what belongs to A? Call it for every kind of record the app holds. */
+export async function checkOtherPerson(base, { path: p, owner, other, method = "GET", body }) {
+  const go = (cookie) => get(base + p, { method, headers: { cookie, origin: base, ...(body ? { "content-type": "application/json" } : {}) }, body: body && JSON.stringify(body) });
+  const mine = method === "GET" ? await go(owner) : null;
+  if (mine && !mine.ok) return result("other-person", `${method} ${p}`, null, "high", `The owner got ${mine.status}: the test proves nothing, fix it first`);
+  const theirs = await go(other), stranger = await go("");
+  const open = [["another account", theirs], ["a signed-out stranger", stranger]].filter(([, r]) => r.status < 300).map(([w, r]) => `${w} got ${r.status}`);
+  return result("other-person", `Only its owner may ${method} ${p}`, !open.length, "critical", open.join("; ") || `Refused: ${theirs.status} to another account, ${stranger.status} to a stranger`);
+}
+
+export async function probe(c) {
+  localOnly(c.base);
+  // Sign in before anything else: the other attacks use up the sign-in limit.
+  const s = c.signIn && (await signIn(c.base, c.signIn));
+  const out = [...(await checkHeaders(c.base, c.page)), await checkExposedFiles(c.base)];
+  if (c.private?.length) out.push(await checkPrivate(c.base, c.private), await checkCors(c.base, c.private));
+  if (c.inputs?.length) out.push(await checkInputs(c.base, c.inputs));
+  if (c.redirects?.length) out.push(await checkRedirects(c.base, c.redirects));
+  if (c.apis?.length) out.push(await checkBadData(c.base, c.apis));
+  if (c.signIn) {
+    out.push(result("sign-in", "The test account can sign in", s.ok ? true : null, "high", `Answer ${s.status}`));
+    if (s.ok) {
+      out.push(checkCookies(s.set, c.base.startsWith("https:")));
+      if (c.apis?.length) out.push(await checkBadData(c.base, c.apis, s.cookie));
+    }
+    if (c.wrong && c.unknown) out.push(await checkEnumeration(c.base, c.signIn, c.wrong, c.unknown));
+    if (c.wrong) out.push(...(await checkGuessing(c.base, c.signIn, c.wrong))); // last: it uses up the limit
+  }
+  return out;
+}
+
+export async function live(base) {
+  const u = new URL(base);
+  if (u.protocol !== "https:") throw new Error("A live site is checked at its https address.");
+  // Only a page served in the clear is a failure: a 4xx/5xx may come from a proxy on our side.
+  const plain = await get(`http://${u.host}/`).then((r) => (/^https:/.test(r.headers.get("location") ?? "") ? true : r.status < 400 ? false : null), () => null);
+  return [result("https", "The plain address moves to the secure one", plain, "medium", plain === null ? "Could not be told from here: open the http address in a browser" : ""), ...(await checkHeaders(u.origin)), await checkExposedFiles(u.origin)];
+}
+
+export function print(results) {
+  for (const r of results) console.log(`${r.result.toUpperCase().padEnd(6)} ${(r.level ?? "").padEnd(8)} ${r.title}${r.detail ? `  [${r.detail}]` : ""}`);
+  console.log(`\n${results.filter((r) => r.result === "pass").length} passed, ${results.filter((r) => r.result === "fail").length} failed, ${results.filter((r) => r.result === "review").length} to review.`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const a = process.argv.slice(2);
+  if (a[0] === "--live" && !a.includes("--ours")) throw new Error("Add --ours to confirm this site belongs to Bhadraavel Technologies.");
+  const r = a[0] === "--live" ? await live(a[1]) : await probe(JSON.parse(readFileSync(a[0], "utf8")));
+  print(r);
+  process.exitCode = r.some((x) => x.result === "fail" && ["critical", "high"].includes(x.level)) ? 1 : 0;
+}

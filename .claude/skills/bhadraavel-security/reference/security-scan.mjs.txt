@@ -1,0 +1,224 @@
+// Security scan of an app's source (bhadraavel-security). Read-only, no dependencies.
+//   node security-scan.mjs [--root <app>] [--history] [--no-audit] [--json]
+// Finds what can be recognised by reading: secrets in git, risky code,
+// doors with no visible guard, container and workflow mistakes, known-vulnerable
+// packages. "review" means a person must look; it is not a verdict.
+// Secrets are never printed: only the kind, the place and the first characters.
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const LEVELS = ["critical", "high", "medium", "low", "review"];
+
+const SECRETS = [
+  ["Private key", /-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----[\s\\n]+[A-Za-z0-9+/=]{20,}/],
+  ["Razorpay live key", /\brzp_live_[A-Za-z0-9]{14}\b/, "medium"], // the id is public by design; its secret is not
+  ["AWS access key", /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/],
+  ["GitHub token", /\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})\b/],
+  ["Google API key", /\bAIza[0-9A-Za-z_-]{35}\b/],
+  ["Google OAuth secret", /\bGOCSPX-[0-9A-Za-z_-]{20,}/],
+  ["Slack token", /\bxox[abprs]-[0-9A-Za-z-]{20,}/],
+  ["Stripe live key", /\b[sr]k_live_[0-9A-Za-z]{20,}/],
+  ["Resend key", /\bre_[0-9A-Za-z]{6,}_[0-9A-Za-z]{16,}\b/],
+  ["Anthropic or OpenAI key", /\bsk-(?:ant-|proj-)[0-9A-Za-z_-]{24,}/],
+  ["Telegram bot token", /\b\d{8,10}:AA[0-9A-Za-z_-]{33}\b/],
+];
+const ASSIGNED = /\b([A-Za-z0-9_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_?KEY|PRIVATE_KEY)[A-Za-z0-9_]*)["']?\s*[:=]\s*["'`]?([A-Za-z0-9+/_=-]{16,})/gi;
+const DB_URL = /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/([^:\s/@]+):([^@\s"'`]+)@([^\s:/"'`]+)/g;
+
+export function entropy(s) {
+  const n = {};
+  for (const c of s) n[c] = (n[c] ?? 0) + 1;
+  return -Object.values(n).reduce((t, k) => t + (k / s.length) * Math.log2(k / s.length), 0);
+}
+export const redact = (s) => `${s.slice(0, 4)}… (${s.length} characters)`;
+
+/** A real-looking random value, not a word, a placeholder or a variable. */
+const looksRandom = (v) =>
+  entropy(v) >= 3.5 && /[0-9]/.test(v) && /[A-Za-z]/.test(v) &&
+  !/change|example|placeholder|your[-_]|dummy|sample|localhost|xxxx|test|fake|1234567/i.test(v);
+
+const lineAt = (text, i) => text.slice(0, i).split("\n").length;
+const isTest = (f) => /(^|\/)(tests?|__tests__|e2e|fixtures)\/|\.(test|spec)\.[a-z]+(\.txt)?$/.test(f);
+const isDoc = (f) => /\.(md|mdx|txt)$/.test(f) && !/\.(ts|js|mjs|tsx)\.txt$/.test(f);
+
+export function scanSecrets(file, text) {
+  const out = [];
+  const add = (kind, value, i, level = "critical") =>
+    out.push({ level, rule: "secret", file, line: lineAt(text, i), what: `${kind}: ${redact(value)}` });
+  for (const [kind, re, level] of SECRETS) {
+    const m = re.exec(text);
+    if (m) add(kind, m[0], m.index, level);
+  }
+  for (const m of text.matchAll(ASSIGNED))
+    if (looksRandom(m[2]) && !out.some((o) => o.line === lineAt(text, m.index)))
+      add(`Value given to ${m[1]}`, m[2], m.index, isTest(file) ? "review" : "critical");
+  for (const m of text.matchAll(DB_URL))
+    if (!/^[$<{]/.test(m[2]) && !/^(?:localhost|127\.0\.0\.1|db|postgres|host|[$<{].*)$/i.test(m[3]) && m[2] !== m[1])
+      add(`Database password for ${m[3]}`, m[2], m.index, isTest(file) || isDoc(file) ? "review" : "critical");
+  return out;
+}
+
+const CODE = [
+  ["high", "sql-injection", /sql\.raw\(\s*(?:`[^`]*\$\{|[A-Za-z_$][\w.$]*\s*[+)])|\.(?:query|execute|unsafe)\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+)/g, "SQL built from text: use parameters"],
+  ["high", "command-injection", /\b(?:exec|execSync)\(\s*(?:`[^`]*\$\{|["'][^"']*["']\s*\+)/g, "A shell command built from text: use execFile with a list"],
+  ["high", "eval", /(?<![\w.])eval\(|new Function\(/g, "Code run from text"],
+  ["high", "tls-off", /rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0/g, "Certificate checking is switched off"],
+  ["high", "public-secret", /\b(?:NEXT_PUBLIC|VITE|REACT_APP)_[A-Z0-9_]*(?:SECRET|PASSWORD|PRIVATE)[A-Z0-9_]*/g, "A secret with a public prefix is sent to every browser"],
+  ["medium", "weak-hash", /createHash\(\s*["'](?:md5|sha1)["']/g, "MD5 or SHA-1: fine for a cache key, never for a password, code or signature"],
+  ["medium", "weak-random", /(?:token|otp|code|secret|password|session)\w*\s*=[^;\n]{0,60}Math\.random\(/gi, "Math.random() is guessable: use crypto.randomInt or randomBytes"],
+  ["medium", "cors-any", /Access-Control-Allow-Origin["']?\s*[:,]\s*["']\*/g, "Any website may read this response"],
+  ["review", "raw-html", /dangerouslySetInnerHTML|\.innerHTML\s*=|v-html=/g, "HTML put in unescaped: check it can never hold what a person typed"],
+  ["review", "token-in-browser", /localStorage\.setItem\([^)]*(?:token|session|jwt)/gi, "A sign-in token in localStorage can be stolen by any injected script"],
+  ["review", "server-fetch", /\bfetch\(\s*(?:url|href|link|target|body\.\w+|input\.\w+|req\.\w+)/g, "If a person chooses this address, the server can be made to call private ones (SSRF)"],
+];
+
+export function scanCode(file, text) {
+  if (!/\.(ts|tsx|js|jsx|mjs|cjs|vue|php|py)$/.test(file) || isTest(file)) return [];
+  const out = [];
+  for (const [level, rule, re, what] of CODE)
+    for (const m of text.matchAll(re)) out.push({ level, rule, file, line: lineAt(text, m.index), what });
+  return out;
+}
+
+export const GUARDS =
+  /\b(?:require|ensure|assert)[A-Z]\w*\(|\b(?:currentSession|getSession|getServerSession|currentUser|auth|adminGuard|adminAuthorized|authorized?|authenticate|isAdmin|verify\w*|checkKey|timingSafeEqual|handleWebhook|toNextJsHandler)\(/;
+
+/** Every door into the server that shows no guard: route handlers and exported server actions. */
+export function scanDoors(file, text, guards = GUARDS) {
+  const out = [];
+  if (/(^|\/)route\.(ts|js|tsx)$/.test(file) && !guards.test(text))
+    out.push({ level: "review", rule: "open-route", file, line: 1, what: "No sign-in, key or signature check seen: confirm it is meant to be public and gives nothing away" });
+  if (/^\s*["']use server["']/.test(text)) {
+    const heads = [...text.matchAll(/^export (?:async function|const) (\w+)/gm)];
+    // Local helpers that themselves hold a guard count as guards.
+    const helpers = [...text.matchAll(/^(?:async )?function (\w+)|^const (\w+)\s*=/gm)]
+      .filter((h) => {
+        const rest = text.slice(h.index + 1);
+        const end = rest.search(/^(?:export |async function|function|const )/m);
+        return guards.test(end < 0 ? rest : rest.slice(0, end));
+      })
+      .map((h) => h[1] ?? h[2]);
+    heads.forEach((h, i) => {
+      const body = text.slice(h.index, heads[i + 1]?.index ?? text.length);
+      if (!guards.test(body) && !helpers.some((n) => body.includes(`${n}(`)))
+        out.push({ level: "review", rule: "open-action", file, line: lineAt(text, h.index), what: `Server action ${h[1]}() shows no sign-in check: anyone can call it directly, whatever the page shows` });
+    });
+  }
+  return out;
+}
+
+export function scanDeploy(file, text) {
+  const out = [];
+  const add = (level, rule, what, line = 1) => out.push({ level, rule, file, line, what });
+  if (/(^|\/)Dockerfile[^/]*$/.test(file)) {
+    if (!/^USER\s+(?!root\b)/m.test(text)) add("medium", "container-root", "The container runs as root: add a USER line");
+    if (/^(?:ARG|ENV)\s+\w*(?:SECRET|PASSWORD|TOKEN)\w*=\S+/m.test(text)) add("high", "secret-in-image", "A secret is baked into the image");
+  }
+  if (/compose[^/]*\.ya?ml$/.test(file)) {
+    for (const m of text.matchAll(/^\s*-\s*["']?(?:0\.0\.0\.0:)?\d+:(5432|3306|6379|27017)\b/gm))
+      add("high", "database-exposed", `Port ${m[1]} (a database) is open to the internet; Docker bypasses ufw. Remove it or bind to 127.0.0.1`, lineAt(text, m.index));
+    if (/privileged:\s*true/.test(text)) add("high", "container-privileged", "A privileged container owns the whole server");
+    if (/docker\.sock/.test(text)) add("review", "docker-socket", "Whoever controls this container controls the server");
+  }
+  if (/^\.github\/workflows\//.test(file)) {
+    if (/pull_request_target/.test(text)) add("high", "workflow-target", "pull_request_target runs with secrets on a stranger's code");
+    if (/\$\{\{\s*github\.(?:event\.(?:issue|pull_request|comment|head_commit)\.(?:title|body|message)|head_ref)/.test(text))
+      add("high", "workflow-injection", "Text a stranger typed is pasted into a workflow: pass it through env");
+    for (const m of text.matchAll(/uses:\s*([\w.-]+)\/[\w./-]+@(?![0-9a-f]{40})\S+/g))
+      if (!/^(actions|github)$/.test(m[1]))
+        add("low", "workflow-unpinned", `${m[0].replace(/uses:\s*/, "")} can change under us; pin it to a full commit id`, lineAt(text, m.index));
+  }
+  return out;
+}
+
+const BAD_FILES = /(^|\/)(\.env(?!\.example$|\.sample$|\.template$)[^/]*|[^/]+\.(pem|p12|pfx|jks|keystore)|id_(rsa|ed25519)|[^/]*service-account[^/]*\.json|[^/]+\.(sql\.gz|dump))$/;
+
+/** Findings the owner has accepted, each with a reason and an end date: [{ rule, file, reason, until }]. */
+export function applyAccepted(findings, accepted, today = new Date()) {
+  const kept = [], waived = [];
+  for (const f of findings) {
+    const a = accepted.find((x) => x.rule === f.rule && x.file === f.file && x.reason && x.until && new Date(x.until) >= today);
+    (a ? waived : kept).push(f);
+  }
+  return { kept, waived };
+}
+
+/** npm audit, told apart: what ships to the server matters more than build tools. */
+export function auditFindings(all, prod) {
+  const shipped = new Set(Object.keys(prod?.vulnerabilities ?? {}));
+  return Object.values(all?.vulnerabilities ?? {})
+    .filter((v) => v.via.some((x) => typeof x === "object"))
+    .map((v) => {
+      const live = shipped.has(v.name);
+      const sev = v.severity === "moderate" ? "medium" : v.severity === "info" ? "low" : v.severity;
+      const title = v.via.find((x) => typeof x === "object").title;
+      return { level: live ? sev : "low", rule: "package", file: "package-lock.json", line: 1, what: `${v.name} (${v.severity}, ${live ? "part of the production install" : "build or test tool only"}): ${title}` };
+    });
+}
+
+const git = (root, ...a) => execFileSync("git", ["-C", root, ...a], { maxBuffer: 1 << 29 }).toString();
+
+export function scanHistory(root) {
+  const out = [];
+  if (git(root, "rev-parse", "--is-shallow-repository").trim() === "true")
+    out.push({ level: "review", rule: "history", file: ".git", line: 1, what: "Only part of the history is here: git fetch --unshallow, then scan again" });
+  let commit = "", file = "";
+  const seen = new Set();
+  for (const l of git(root, "log", "--all", "-p", "--no-color", "--unified=0", "--format=commit %h", "--", ".", ":!*lock*", ":!*.svg", ":!*.map").split("\n")) {
+    if (l.startsWith("commit ")) commit = l.slice(7);
+    else if (l.startsWith("+++ b/")) {
+      file = l.slice(6);
+      if (BAD_FILES.test(file) && !seen.has(file)) { seen.add(file); out.push({ level: "high", rule: "secret-file-history", file, line: 1, what: `Was committed (${commit}): every secret in it must be changed` }); }
+    } else if (l.startsWith("+") && l.length < 2000)
+      for (const f of scanSecrets(file, l.slice(1))) {
+        const k = `${file}|${f.what}`;
+        if (!seen.has(k)) { seen.add(k); out.push({ ...f, rule: "secret-history", what: `${f.what}, in commit ${commit}` }); }
+      }
+  }
+  return out;
+}
+
+export function scanApp(root, { history = false, audit = true } = {}) {
+  const files = git(root, "ls-files", "-z").split("\0").filter(Boolean);
+  const found = [];
+  let headers = false, next = false;
+  for (const f of files) {
+    if (BAD_FILES.test(f)) found.push({ level: "critical", rule: "secret-file", file: f, line: 1, what: "This kind of file must not be in git" });
+    const full = path.join(root, f);
+    if (/lock|\.min\.|^\.claude\/|(^|\/)drizzle\/meta\//.test(f) || !existsSync(full) || !statSync(full).isFile() || statSync(full).size > 1e6) continue;
+    const buf = readFileSync(full);
+    if (buf.includes(0)) continue;
+    const text = buf.toString();
+    if (/(^|\/)next\.config\./.test(f)) next = true;
+    if (/(next\.config|proxy|middleware|compose|traefik|nginx|caddy|server|app)[^/]*$/i.test(f) && /X-Frame-Options|frame-ancestors|Content-Security-Policy|helmet\(|stsSeconds/i.test(text)) headers = true;
+    found.push(...scanSecrets(f, text), ...scanCode(f, text), ...scanDoors(f, text), ...scanDeploy(f, text));
+  }
+  if (next && !headers) found.push({ level: "medium", rule: "no-headers", file: "next.config", line: 1, what: "No security headers set in the app or its proxy: pages can be framed by another site (clickjacking)" });
+  if (!files.some((f) => /(^|\/)\.gitignore$/.test(f) && /^\/?\.env/m.test(readFileSync(path.join(root, f), "utf8"))))
+    found.push({ level: "high", rule: "gitignore", file: ".gitignore", line: 1, what: ".env is not ignored: the next commit may carry the secrets" });
+  if (history) found.push(...scanHistory(root));
+  if (audit && files.includes("package-lock.json")) {
+    const run = (...x) => { try { return JSON.parse(spawnSync("npm", ["audit", "--json", ...x], { cwd: root, timeout: 60000, maxBuffer: 1 << 27 }).stdout.toString()); } catch { return null; } };
+    const all = run(), prod = run("--omit=dev");
+    if (all?.vulnerabilities) found.push(...auditFindings(all, prod));
+    else found.push({ level: "review", rule: "package", file: "package-lock.json", line: 1, what: "npm audit could not run: the packages are NOT checked" });
+  }
+  const list = path.join(root, "security-accepted.json");
+  const { kept, waived } = applyAccepted(found, existsSync(list) ? JSON.parse(readFileSync(list, "utf8")) : []);
+  kept.sort((a, b) => LEVELS.indexOf(a.level) - LEVELS.indexOf(b.level) || a.file.localeCompare(b.file));
+  return { files: files.length, findings: kept, accepted: waived };
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const a = process.argv.slice(2);
+  const root = path.resolve(a.includes("--root") ? a[a.indexOf("--root") + 1] : ".");
+  const r = scanApp(root, { history: a.includes("--history"), audit: !a.includes("--no-audit") });
+  if (a.includes("--json")) console.log(JSON.stringify(r, null, 2));
+  else {
+    for (const f of r.findings) console.log(`${f.level.toUpperCase().padEnd(8)} ${f.rule.padEnd(18)} ${f.file}:${f.line}  ${f.what}`);
+    console.log(`\n${r.files} files. ${LEVELS.map((l) => `${r.findings.filter((f) => f.level === l).length} ${l}`).join(", ")}; ${r.accepted.length} accepted earlier.`);
+  }
+  process.exitCode = r.findings.some((f) => f.level === "critical" || f.level === "high") ? 1 : 0;
+}
