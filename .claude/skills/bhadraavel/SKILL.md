@@ -1,6 +1,6 @@
 ---
 name: bhadraavel
-description: The front door to every Bhadraavel skill. Finds the skills installed in this app, asks what the user is trying to do, and runs the right one — or a bundle of them in the right order (a new app from scratch, adding payments, connecting to the support desk and the error bus, branding and images, automatic deploys, testing a feature and showing the results). Use whenever the user types /bhadraavel, asks "what skills do we have", "which skill should I use", wants a menu or a catalog of the Bhadraavel skills, or describes a goal without naming a skill.
+description: The front door to every Bhadraavel skill. Finds the skills installed in this app, asks what the user is trying to do, and runs the right one — or a bundle of them in the right order (a new app from scratch, adding payments, connecting to the support desk and the error bus, branding and images, automatic deploys, testing a feature and showing the results, checking the app for security holes). Use whenever the user types /bhadraavel, asks "what skills do we have", "which skill should I use", wants a menu or a catalog of the Bhadraavel skills, or describes a goal without naming a skill.
 ---
 
 # /bhadraavel — the master skill
@@ -43,6 +43,8 @@ about what is missing, not what is done. Cheap markers:
 | `bhadraavel-share` | a Share button / `share` module |
 | `bhadraavel-appusage` | a `usage_events` table, `/admin/usage`, `USAGE_SALT_SECRET` in `.env.example` |
 | `bhadraavel-testenablement` | `tests/e2e/lib/test-results.mjs` and a `test-results/` folder |
+| `bhadraavel-android` | `twa/twa-manifest.json` and a `.well-known/assetlinks.json` |
+| `bhadraavel-security` | nothing to look for: it is a check, not a feature. Offer it when the app takes payments, holds personal or health data, or is about to launch |
 | `github-vps-deploy` | `.github/workflows/deploy.yml` and `deploy/redeploy.sh` |
 
 Say what you found in one short list ("Already here: footer, support
@@ -89,7 +91,8 @@ one-line reason per step and let the user drop steps.
 | 7 | `bhadraavel-appusage` | registrations, renewals, visitors per feature and the customer list; after payments, so trial vs paid and renewals are counted from day one |
 | 8 | `bhadraavel-image-editor` — **only if there is a logo or people's photos** | operator-only uploads |
 | 9 | `bhadraavel-share` — **only for apps with a result or a screen worth sharing** | the Share button |
-| 10 | `github-vps-deploy` | CI on pull requests, auto-redeploy on main; last, once there is something to deploy |
+| 10 | `bhadraavel-security` | find and close the holes on a local copy before strangers can reach it |
+| 11 | `github-vps-deploy` | CI on pull requests, auto-redeploy on main; last, once there is something to deploy |
 
 Ask about 6, 8 and 9 in one question (multi-select) before starting.
 
@@ -143,10 +146,30 @@ whenever the user asks for proof, test results or screenshots. It needs
 the app running locally with its database; it never runs against a real
 customer.
 
+### H. Publish on the Play Store (Android)
+
+| Step | Skill | Why |
+|---|---|---|
+| 1 | `bhadraavel-footer` *(if missing)* | the Privacy link the Play listing needs |
+| 2 | `bhadraavel-support` *(if missing)* | a way to request account deletion, which Google requires |
+| 3 | `bhadraavel-razorpay`'s store build *(paid apps, if missing)* | nothing is sold inside the Play app |
+| 4 | `bhadraavel-android` | the wrapper, `assetlinks.json`, the signed app and the Play Console |
+
 ### G. Keep an app to the standard (audit, then fix)
 
 Section 2 in full, as a table of applied / missing, then offer to run the
 missing ones as a bundle in the order of A.
+
+### I. Is this app safe?
+
+| Step | Skill | Why |
+|---|---|---|
+| 1 | `bhadraavel-security` | scan, review, attacks on a local copy, report, fixes with tests |
+| 2 | `bhadraavel-error-reporting` *(if missing)* | know about a burst of failures as it happens |
+
+If the user says an app **has been** hacked or a key has leaked, run
+`bhadraavel-security` at once, without the menu: it starts with its
+breach plan.
 
 ## 5. Running a skill from here
 
@@ -165,7 +188,8 @@ When asked for the whole catalog, print it as a table — `/<name>` and
 the first sentence of its description — grouped as: **start** (appreq),
 **every app** (footer, support, error-reporting, appusage, deploy), **paid apps**
 (razorpay), **images and sharing** (image-editor, gemini-image, share),
-**testing** (testenablement),
+**testing and safety** (testenablement, security),
+**mobile** (android),
 **other** (anything else installed). Then ask which to run.
 
 ## 7. Adding a skill to the factory

@@ -1,6 +1,7 @@
 # Skills managed by bhadraaveltechnologies/Bhadraa-SkillFactory.
 # Change them there, not here: the next sync replaces them.
 bhadraavel
+bhadraavel-android
 bhadraavel-appreq
 bhadraavel-appusage
 bhadraavel-error-reporting
@@ -8,6 +9,7 @@ bhadraavel-footer
 bhadraavel-gemini-image
 bhadraavel-image-editor
 bhadraavel-razorpay
+bhadraavel-security
 bhadraavel-share
 bhadraavel-support
 bhadraavel-testenablement
